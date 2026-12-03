@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Safe Linux USB drive helper for Sigil.
+Invoked by udev on plug/unplug and by the agent's usb tool via scoped sudo.
+Every operation validates that the target is a removable USB block device and never the host system disk."""
+import fcntl
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+
+CONTAINER = os.getenv("SANDBOX_CONTAINER_NAME", "sigil-sandbox")
+HOST_ROOT = os.getenv("SIGIL_USB_HOST_ROOT", "/var/lib/sigil-usb")
+INSIDE_ROOT = "/workspace/usb"
+OWNER_UID = int(os.getenv("SIGIL_OWNER_UID", "1000"))
+OWNER_GID = int(os.getenv("SIGIL_OWNER_GID", str(OWNER_UID)))
+LOCK = "/run/sigil-usb.lock"
+MOUNTABLE = ("vfat", "exfat", "ntfs", "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "hfsplus", "iso9660", "udf")
+READ_ONLY_TYPES = ("iso9660", "udf")
+NO_OWNERS = ("vfat", "exfat", "ntfs")
+MBR_LIMIT_SECTORS = 2 ** 32
+MKFS = {
+    "exfat": lambda dev, label: ["mkfs.exfat"] + (["-L", label[:15]] if label else []) + [dev],
+    "fat32": lambda dev, label: ["mkfs.vfat", "-F", "32"] + (["-n", label[:11].upper()] if label else []) + [dev],
+    "ntfs": lambda dev, label: ["mkfs.ntfs", "-Q", "-F"] + (["-L", label[:32]] if label else []) + [dev],
+    "ext4": lambda dev, label: ["mkfs.ext4", "-F", "-q"] + (["-L", label[:16]] if label else []) + [dev],
+}
+
+
+def run(*command, **kwargs):
+    return subprocess.run(command, capture_output=True, text=True, **kwargs)
+
+
+def output(*command) -> str:
+    return run(*command).stdout.strip()
+
+
+class Refused(Exception):
+    pass
+
+
+def fail(message: str):
+    raise Refused(message)
+
+
+def parent_disk(name: str) -> str:
+    path = os.path.realpath(f"/sys/class/block/{name}")
+    return os.path.basename(os.path.dirname(path)) if os.path.exists(f"{path}/partition") else name
+
+
+def system_disk() -> str:
+    return parent_disk(os.path.basename(output("findmnt", "-no", "SOURCE", "/")))
+
+
+def is_usb(name: str) -> bool:
+    disk = parent_disk(name)
+    return disk != system_disk() and output("lsblk", "-ndo", "TRAN", f"/dev/{disk}") == "usb"
+
+
+def usb_disk(name: str) -> str:
+    if not re.fullmatch(r"sd[a-z]+[0-9]*", name) or not os.path.exists(f"/sys/class/block/{name}"):
+        fail(f"No such block device: {name}")
+    if not is_usb(name):
+        fail(f"{name} is not a USB device and cannot be touched.")
+    return parent_disk(name)
+
+
+def partitions(disk: str) -> list:
+    return sorted(n for n in os.listdir(f"/sys/block/{disk}") if n.startswith(disk))
+
+
+def probe(name: str) -> dict:
+    lines = output("blkid", "-p", "-o", "export", f"/dev/{name}").splitlines()
+    return {key: re.sub(r"\\(.)", r"\1", value) for key, value in (line.split("=", 1) for line in lines if "=" in line)}
+
+
+def mounted_at(name: str) -> str:
+    return output("findmnt", "-nro", "TARGET", "-S", f"/dev/{name}").split("\n")[0]
+
+
+def sync_nodes():
+    pid = output("docker", "inspect", "-f", "{{if .State.Running}}{{.State.Pid}}{{end}}", CONTAINER)
+    if not pid:
+        return
+    dev = f"/proc/{pid}/root/dev"
+    wanted = {}
+    for name in os.listdir("/sys/class/block"):
+        if re.fullmatch(r"sd[a-z]+[0-9]*", name) and is_usb(name):
+            with open(f"/sys/class/block/{name}/dev") as f:
+                major, minor = f.read().strip().split(":")
+            wanted[name] = os.makedev(int(major), int(minor))
+    for name in os.listdir(dev):
+        path = f"{dev}/{name}"
+        if re.fullmatch(r"sd[a-z]+[0-9]*", name):
+            info = os.lstat(path)
+            if not stat.S_ISBLK(info.st_mode) or wanted.get(name) != info.st_rdev:
+                os.unlink(path)
+    for name, number in wanted.items():
+        if not os.path.lexists(f"{dev}/{name}"):
+            os.mknod(f"{dev}/{name}", stat.S_IFBLK | 0o660, number)
+
+
+def drop_empty_folders():
+    for name in os.listdir(HOST_ROOT):
+        path = f"{HOST_ROOT}/{name}"
+        if not os.path.ismount(path) and not os.listdir(path):
+            os.rmdir(path)
+
+
+def drop_dead_mounts():
+    for line in output("findmnt", "-rno", "SOURCE,TARGET").splitlines():
+        source, _, target = line.partition(" ")
+        if target.startswith(HOST_ROOT + "/") and not os.path.exists(f"/sys/class/block/{os.path.basename(source)}"):
+            run("umount", "-l", target)
+
+
+def do_mount(name: str) -> str:
+    where = mounted_at(name)
+    if where:
+        return where
+    if name == parent_disk(name) and partitions(name):
+        return ""
+    info = probe(name)
+    kind = info.get("TYPE", "")
+    if kind not in MOUNTABLE:
+        return ""
+    folder = re.sub(r"[^\w.-]+", "_", info.get("LABEL") or name).strip("._-") or name
+    target = f"{HOST_ROOT}/{folder}"
+    if os.path.ismount(target):
+        target = f"{target}_{name}"
+    os.makedirs(target, exist_ok=True)
+    options = "nosuid,nodev"
+    if kind in NO_OWNERS:
+        options += f",uid={OWNER_UID},gid={OWNER_GID},umask=000"
+    if kind in READ_ONLY_TYPES:
+        options += ",ro"
+    driver = "ntfs3" if kind == "ntfs" else kind
+    res = run("mount", "-t", driver, "-o", options, f"/dev/{name}", target)
+    if res.returncode:
+        res = run("mount", "-t", driver, "-o", options + ",ro", f"/dev/{name}", target)
+    if res.returncode:
+        os.rmdir(target)
+        fail(f"Failed to mount {name}: {res.stderr.strip()[:200]}")
+    return target
+
+
+def mount_quietly(name: str):
+    try:
+        do_mount(name)
+    except Refused as e:
+        print(e, flush=True)
+
+
+def do_unmount(name: str):
+    where = mounted_at(name)
+    if not where:
+        return
+    run("sync")
+    res = run("umount", where)
+    if res.returncode:
+        fail(f"{name} is busy and could not be unmounted: {res.stderr.strip()[:200]}")
+    drop_empty_folders()
+
+
+def inside(path: str) -> str:
+    return path.replace(HOST_ROOT, INSIDE_ROOT, 1) if path else ""
+
+
+def do_format(name: str, kind: str, label: str) -> dict:
+    disk = usb_disk(name)
+    if kind not in MKFS:
+        fail(f"Unsupported filesystem: {kind}. Supported: exfat, fat32, ntfs, ext4.")
+    target = name
+    for part in ([disk] + partitions(disk)) if name == disk else [name]:
+        do_unmount(part)
+    if name == disk:
+        with open(f"/sys/block/{disk}/size") as f:
+            sectors = int(f.read())
+        table = "msdos" if sectors < MBR_LIMIT_SECTORS else "gpt"
+        run("wipefs", "-a", f"/dev/{disk}")
+        res = run("parted", "-s", f"/dev/{disk}", "mklabel", table, "mkpart", "primary", "1MiB", "100%")
+        if res.returncode:
+            fail(f"Failed to partition {disk}: {res.stderr.strip()[:200]}")
+        run("udevadm", "settle", "--timeout=15")
+        target = f"{disk}1"
+        for _ in range(30):
+            if os.path.exists(f"/dev/{target}"):
+                break
+            time.sleep(0.5)
+    else:
+        run("wipefs", "-a", f"/dev/{target}")
+    res = run(*MKFS[kind](f"/dev/{target}", label))
+    if res.returncode:
+        fail(f"Failed to format {target}: {res.stderr.strip()[:200]}")
+    run("udevadm", "settle", "--timeout=15")
+    where = do_mount(target)
+    if where and kind == "ext4":
+        os.chown(where, OWNER_UID, OWNER_GID)
+    sync_nodes()
+    return {"ok": True, "device": target, "filesystem": kind, "mount_dir": inside(where)}
+
+
+def do_rescan(device: str) -> dict:
+    disk = usb_disk(device)
+    res = run("partprobe", f"/dev/{disk}")
+    if res.returncode:
+        fail(f"Failed to rescan {disk}; unmount partitions first: {res.stderr.strip()[:200]}")
+    run("udevadm", "settle", "--timeout=15")
+    return listing()
+
+
+def listing() -> dict:
+    sync_nodes()
+    data = json.loads(output("lsblk", "-J", "-o", "NAME,TYPE,TRAN,SIZE,MOUNTPOINTS,MODEL,FSAVAIL,FSUSE%,RO"))
+    disks = []
+    for disk in data["blockdevices"]:
+        if disk.get("tran") != "usb" or disk["name"] == system_disk():
+            continue
+        parts = []
+        for part in disk.get("children") or [disk]:
+            info = probe(part["name"])
+            parts.append(
+                {
+                    "device": part["name"],
+                    "size": part["size"],
+                    "filesystem": info.get("TYPE"),
+                    "label": info.get("LABEL"),
+                    "mount_dir": inside(next((m for m in part.get("mountpoints") or [] if m), "")),
+                    "available": part.get("fsavail"),
+                    "used_pct": part.get("fsuse%"),
+                }
+            )
+        disks.append(
+            {
+                "disk": disk["name"],
+                "size": disk["size"],
+                "model": disk.get("model"),
+                "read_only": bool(disk.get("ro")),
+                "partitions": parts,
+            }
+        )
+    return {"ok": True, "count": len(disks), "usb": disks}
+
+
+def on_event(action: str, name: str):
+    if action == "remove":
+        drop_dead_mounts()
+        drop_empty_folders()
+    elif re.fullmatch(r"sd[a-z]+[0-9]*", name) and is_usb(name):
+        mount_quietly(name)
+    sync_nodes()
+
+
+def at_boot():
+    drop_dead_mounts()
+    drop_empty_folders()
+    for name in sorted(os.listdir("/sys/class/block")):
+        if re.fullmatch(r"sd[a-z]+[0-9]*", name) and is_usb(name):
+            mount_quietly(name)
+    sync_nodes()
+
+
+def act(action: str, device: str, third: str, fourth: str) -> dict:
+    if action == "event":
+        on_event(device, third)
+        return {"ok": True}
+    if action == "boot":
+        at_boot()
+        return {"ok": True}
+    if action == "sync":
+        sync_nodes()
+        return {"ok": True}
+    if action == "list":
+        return listing()
+    if action == "mount":
+        usb_disk(device)
+        where = do_mount(device)
+        if not where:
+            fail(f"No mountable filesystem found on {device}.")
+        sync_nodes()
+        return {"ok": True, "device": device, "mount_dir": inside(where)}
+    if action == "unmount":
+        usb_disk(device)
+        do_unmount(device)
+        return {"ok": True, "device": device, "status": "unmounted"}
+    if action == "eject":
+        disk = usb_disk(device)
+        for part in [disk] + partitions(disk):
+            do_unmount(part)
+        run("sync")
+        with open(f"/sys/block/{disk}/device/delete", "w") as f:
+            f.write("1")
+        sync_nodes()
+        return {"ok": True, "disk": disk, "status": "safe_to_remove"}
+    if action == "format":
+        return do_format(device, third or "exfat", fourth)
+    if action == "rescan":
+        return do_rescan(device)
+    fail(f"Unknown USB action: {action}")
+
+
+def main():
+    action, device, third, fourth = (sys.argv[1:] + [""] * 4)[:4]
+    os.makedirs(HOST_ROOT, mode=0o755, exist_ok=True)
+    with open(LOCK, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            print(json.dumps(act(action, device, third, fourth), ensure_ascii=False))
+        except Refused as e:
+            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+            sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

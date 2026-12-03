@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""Root-owned time-locked host access helper for Sigil.
+Enforces two-step turn-separated owner confirmation, a mandatory wait delay (default 1 hour),
+a fixed active execution window (default 10 minutes), and automatic systemd control-group teardown."""
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+STATE_DIR = os.getenv("SIGIL_HOST_ACCESS_STATE_DIR", "/var/lib/sigil-host-access")
+STATE_PATH = os.path.join(STATE_DIR, "state.json")
+AUDIT_LOG_PATH = os.getenv("SIGIL_HOST_ACCESS_LOG", "/var/log/sigil-host-access.log")
+LOCK_PATH = os.getenv("SIGIL_HOST_ACCESS_LOCK", "/run/sigil-host-access.lock")
+TZ = ZoneInfo(os.getenv("SIGIL_TIMEZONE", "UTC"))
+RUN_USER = os.getenv("SIGIL_HOST_USER", "sigil")
+RUN_GROUP = os.getenv("SIGIL_HOST_GROUP", RUN_USER)
+DEFAULT_WORKDIR = os.getenv("SIGIL_HOST_WORKDIR", "/opt/sigil")
+
+WAIT_SECONDS = max(60, int(os.getenv("HOST_ACCESS_WAIT_SECONDS", "3600")))
+ACTIVE_SECONDS = max(60, int(os.getenv("HOST_ACCESS_WINDOW_SECONDS", "600")))
+COMMAND_MAX_SECONDS = 120
+OUTPUT_LIMIT = 16000
+UNIT_PREFIX = "sigil-hostrun-"
+
+
+def _clock_str(ts: float) -> str:
+    if not ts:
+        return ""
+    return datetime.fromtimestamp(ts, TZ).strftime("%H:%M:%S")
+
+
+def _split_remaining(seconds: float) -> dict:
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    text = f"{hours}h {minutes}m {secs}s"
+    return {
+        "total_seconds": total,
+        "hours": hours,
+        "minutes": minutes,
+        "seconds": secs,
+        "text": text,
+    }
+
+
+def _audit_log(severity: int, message: str):
+    try:
+        stamp = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
+        with open(AUDIT_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"{stamp} [level={severity}] {message}\n")
+    except OSError:
+        pass
+
+
+def _default_state() -> dict:
+    return {
+        "status": "LOCKED",
+        "request_turn": "",
+        "reason": "",
+        "requested_at": 0.0,
+        "confirmed_at": 0.0,
+        "opens_at": 0.0,
+        "expires_at": 0.0,
+    }
+
+
+def _read_state() -> dict:
+    if not os.path.exists(STATE_PATH):
+        return _default_state()
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return _default_state()
+        base = _default_state()
+        base.update(data)
+        return base
+    except (OSError, ValueError):
+        return _default_state()
+
+
+def _write_state(data: dict):
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    tmp = f"{STATE_PATH}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, STATE_PATH)
+    os.chmod(STATE_PATH, 0o600)
+
+
+def _kill_window_units():
+    try:
+        res = subprocess.run(
+            ["systemctl", "list-units", "--type=service", "--no-legend", "--no-pager", f"{UNIT_PREFIX}*"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        for line in (res.stdout or "").splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            unit = parts[0]
+            if unit.startswith(UNIT_PREFIX):
+                subprocess.run(["systemctl", "kill", "--signal=SIGTERM", unit], capture_output=True, timeout=5)
+                subprocess.run(["systemctl", "stop", unit], capture_output=True, timeout=5)
+                subprocess.run(["systemctl", "kill", "--signal=SIGKILL", unit], capture_output=True, timeout=5)
+    except Exception:
+        pass
+
+
+def _process_transitions(state: dict, now: float) -> tuple[dict, str]:
+    event = ""
+    status = state.get("status", "LOCKED")
+    if status == "WAITING" and state.get("opens_at", 0) > 0 and now >= state["opens_at"]:
+        opens_at = float(state["opens_at"])
+        expires_at = opens_at + ACTIVE_SECONDS
+        if now >= expires_at:
+            _kill_window_units()
+            state = _default_state()
+            _write_state(state)
+            _audit_log(2, "Host access window elapsed while offline and was automatically locked.")
+            return state, "LOCKED"
+        state["status"] = "OPEN"
+        state["expires_at"] = expires_at
+        _write_state(state)
+        _audit_log(4, f"Host access window OPENED until {_clock_str(expires_at)}.")
+        event = "OPENED"
+    elif status == "OPEN" and state.get("expires_at", 0) > 0 and now >= state["expires_at"]:
+        _kill_window_units()
+        state = _default_state()
+        _write_state(state)
+        _audit_log(2, "Host access window expired and was automatically locked.")
+        event = "LOCKED"
+    return state, event
+
+
+def _summary(state: dict, now: float, event: str = "") -> dict:
+    status = state.get("status", "LOCKED")
+    result = {
+        "ok": True,
+        "status": status,
+        "event": event,
+        "reason": state.get("reason", ""),
+        "request_turn": state.get("request_turn", ""),
+        "target_timestamp": 0.0,
+    }
+    if status == "WAITING":
+        rem = _split_remaining(state["opens_at"] - now)
+        result["remaining"] = rem
+        result["opens_at_clock"] = _clock_str(state["opens_at"])
+        result["target_timestamp"] = state["opens_at"]
+    elif status == "OPEN":
+        rem = _split_remaining(state["expires_at"] - now)
+        result["remaining"] = rem
+        result["expires_at_clock"] = _clock_str(state["expires_at"])
+        result["target_timestamp"] = state["expires_at"]
+    else:
+        result["remaining"] = _split_remaining(0)
+    return result
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(json.dumps({"ok": False, "error": "subcommand required"}, ensure_ascii=False))
+        sys.exit(2)
+    sub = sys.argv[1]
+    now = time.time()
+
+    with open(LOCK_PATH, "w") as lock_f:
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
+        state = _read_state()
+        state, event = _process_transitions(state, now)
+
+        if sub in ("status", "check"):
+            print(json.dumps(_summary(state, now, event=event), ensure_ascii=False))
+            return
+
+        if sub == "request":
+            turn_id = sys.argv[2] if len(sys.argv) > 2 else ""
+            reason = sys.argv[3][:300] if len(sys.argv) > 3 else ""
+            if state["status"] in ("WAITING", "OPEN"):
+                out = _summary(state, now, event=event)
+                out["note"] = (
+                    f"Host access is already {'waiting' if state['status'] == 'WAITING' else 'open'} "
+                    f"(remaining: {out['remaining']['text']})."
+                )
+                print(json.dumps(out, ensure_ascii=False))
+                return
+            state = _default_state()
+            state["status"] = "AWAITING_CONFIRMATION"
+            state["request_turn"] = str(turn_id)
+            state["reason"] = reason
+            state["requested_at"] = now
+            _write_state(state)
+            _audit_log(2, f"Host access confirmation requested{(': ' + reason[:120]) if reason else ''}.")
+            out = _summary(state, now)
+            out["prompt"] = "Do you want to continue enabling time-locked host access?"
+            print(json.dumps(out, ensure_ascii=False))
+            return
+
+        if sub == "confirm":
+            turn_id = sys.argv[2] if len(sys.argv) > 2 else ""
+            reason = sys.argv[3][:300] if len(sys.argv) > 3 else ""
+            if state["status"] == "WAITING":
+                out = _summary(state, now)
+                out["note"] = f"Security wait period is already running (remaining: {out['remaining']['text']})."
+                print(json.dumps(out, ensure_ascii=False))
+                return
+            if state["status"] == "OPEN":
+                out = _summary(state, now)
+                out["note"] = f"Host access is already open (remaining: {out['remaining']['text']}). Duration cannot be extended."
+                print(json.dumps(out, ensure_ascii=False))
+                return
+            if state["status"] != "AWAITING_CONFIRMATION":
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "status": state["status"],
+                            "error": "A confirmation request must be opened and explicitly approved by the owner first.",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return
+            if turn_id and state.get("request_turn") and str(turn_id) == str(state.get("request_turn")):
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "status": "AWAITING_CONFIRMATION",
+                            "error": "Self-confirmation within the same conversation turn is prohibited. Wait for the owner's reply in the next turn.",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return
+            state["status"] = "WAITING"
+            state["confirmed_at"] = now
+            state["opens_at"] = now + WAIT_SECONDS
+            state["expires_at"] = 0.0
+            if reason:
+                state["reason"] = reason
+            _write_state(state)
+            _audit_log(3, f"Host access confirmed; security wait started (opens at {_clock_str(state['opens_at'])}).")
+            print(json.dumps(_summary(state, now), ensure_ascii=False))
+            return
+
+        if sub in ("cancel", "close", "revoke"):
+            previous = state["status"]
+            _kill_window_units()
+            state = _default_state()
+            _write_state(state)
+            if previous != "LOCKED":
+                _audit_log(2, f"Host access cancelled/locked (previous status: {previous}).")
+            out = _summary(state, now)
+            out["previous_status"] = previous
+            print(json.dumps(out, ensure_ascii=False))
+            return
+
+        if sub == "run":
+            if state["status"] != "OPEN" or now >= state.get("expires_at", 0):
+                out = _summary(state, now, event=event)
+                out["ok"] = False
+                if state["status"] == "WAITING":
+                    out["error"] = f"Host access is still in security wait period. Remaining: {out['remaining']['text']} (opens at {out['opens_at_clock']})."
+                elif state["status"] == "AWAITING_CONFIRMATION":
+                    out["error"] = "Host access has not been confirmed by the owner yet."
+                else:
+                    out["error"] = "Host access is locked. Open a request, obtain owner confirmation, and wait out the delay."
+                print(json.dumps(out, ensure_ascii=False))
+                return
+            workdir = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else DEFAULT_WORKDIR
+            requested_timeout = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else COMMAND_MAX_SECONDS
+            command_text = sys.stdin.read()
+            if not command_text.strip():
+                print(json.dumps({"ok": False, "error": "Command cannot be empty."}, ensure_ascii=False))
+                return
+            remaining_sec = max(1, int(state["expires_at"] - now))
+            timeout_cap = max(1, min(requested_timeout, COMMAND_MAX_SECONDS, remaining_sec))
+            unit_name = f"{UNIT_PREFIX}{uuid.uuid4().hex[:10]}"
+            one_line = " ".join(command_text.strip().splitlines())[:180]
+            _audit_log(3, f"Executing host command: {one_line}")
+            if not os.path.isdir(workdir):
+                workdir = "/"
+
+            fcntl.flock(lock_f, fcntl.LOCK_UN)
+
+            cmd = [
+                "systemd-run",
+                "--wait",
+                "--pipe",
+                "--collect",
+                "--quiet",
+                f"--unit={unit_name}",
+                "--property=KillMode=control-group",
+                f"--property=RuntimeMaxSec={timeout_cap}",
+                f"--uid={RUN_USER}",
+                f"--gid={RUN_GROUP}",
+                f"--working-directory={workdir}",
+                "--",
+                "/bin/bash",
+                "-lc",
+                command_text,
+            ]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_cap + 10)
+                exit_code = proc.returncode
+                stdout = proc.stdout or ""
+                stderr = proc.stderr or ""
+                timed_out = False
+            except subprocess.TimeoutExpired as te:
+                subprocess.run(["systemctl", "kill", "--signal=SIGKILL", f"{unit_name}.service"], capture_output=True, timeout=5)
+                exit_code = -1
+                stdout = te.stdout.decode("utf-8", "replace") if isinstance(te.stdout, bytes) else (te.stdout or "")
+                stderr = te.stderr.decode("utf-8", "replace") if isinstance(te.stderr, bytes) else (te.stderr or "")
+                timed_out = True
+
+            now2 = time.time()
+            fcntl.flock(lock_f, fcntl.LOCK_EX)
+            state2, event2 = _process_transitions(_read_state(), now2)
+            out2 = _summary(state2, now2, event=event2)
+
+            if len(stdout) > OUTPUT_LIMIT:
+                stdout = stdout[:OUTPUT_LIMIT] + f"\n... [truncated, total {len(stdout)} chars]"
+            if len(stderr) > OUTPUT_LIMIT // 2:
+                stderr = stderr[:OUTPUT_LIMIT // 2] + "\n... [truncated]"
+
+            print(
+                json.dumps(
+                    {
+                        "ok": exit_code == 0 and not timed_out,
+                        "returncode": exit_code,
+                        "timed_out": timed_out,
+                        "stdout": stdout,
+                        "stderr": stderr,
+                        "status": out2["status"],
+                        "remaining": out2["remaining"],
+                        "expires_at_clock": out2.get("expires_at_clock", ""),
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return
+
+        print(json.dumps({"ok": False, "error": f"Unknown subcommand: {sub}"}, ensure_ascii=False))
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

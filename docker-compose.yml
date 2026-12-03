@@ -1,0 +1,40 @@
+services:
+  sigil-sandbox:
+    build:
+      context: ./sandbox
+      dockerfile: Dockerfile
+    container_name: sigil-sandbox
+    restart: always
+    shm_size: "1gb"
+    environment:
+      - DISPLAY=:99
+      - BROWSER_DAEMON_PORT=8765
+      - NOVNC_PASSWORD=${NOVNC_PASSWORD:-changeme}
+    volumes:
+      - ./workspace:/workspace
+      - ./data/osint_reports:/workspace/osint-reports:ro
+      - ./config/chrome_policy:/etc/opt/chrome/policies/managed:ro
+    ports:
+      - "127.0.0.1:6080:6080"
+      - "127.0.0.1:8765:8765"
+
+  sigil:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sigil-core
+    restart: always
+    depends_on:
+      - sigil-sandbox
+    env_file:
+      - .env
+    environment:
+      - BROWSER_DAEMON_HOST=sigil-sandbox
+      - BROWSER_DAEMON_PORT=8765
+    volumes:
+      - ./data:/app/data
+      - ./secrets:/app/secrets
+      - ./workspace:/app/workspace
+      - ./config:/app/config:ro
+      - ./docs:/app/docs:ro
+      - /var/run/docker.sock:/var/run/docker.sock

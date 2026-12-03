@@ -1,0 +1,12 @@
+{
+  "deferred_enabled": true,
+  "core_tools": [
+    "shell",
+    "web_search",
+    "browser",
+    "progress_message",
+    "send_voice"
+  ],
+  "idle_evict_turns": 7,
+  "max_search_results": 5
+}
