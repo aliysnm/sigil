@@ -7,6 +7,14 @@
 
 ---
 
+## About
+
+Sigil is a production-hardened, self-hosted autonomous assistant built to run 24/7 on your own Linux machine and talk to a single owner over one continuous Telegram thread. Rather than acting as a stateless chatbot, Sigil maintains long-term semantic memory, compacts and archives its own history without losing details, automates a real persistent Chrome browser inside an isolated Docker sandbox, delegates long tasks to parallel background sub-agents, runs recurring monitors and timers, and enforces strict safety boundaries around passive OSINT, USB drives, and time-locked host access.
+
+See [docs/SYSTEM_GUIDE.md](docs/SYSTEM_GUIDE.md) for the runtime manual and [SECURITY.md](SECURITY.md) for the full threat model.
+
+---
+
 ## Architecture
 
 ```mermaid
