@@ -91,6 +91,25 @@ def test_app_registers_all_approved_optionals_when_enabled(tmp_path: Path) -> No
         assert opt in names
 
     prompt = app.build_system_instruction()
-    assert "Sigil" in prompt
+    for tag in (
+        "<identity>",
+        "<truthfulness>",
+        "<hard_limits>",
+        "<communication>",
+        "<autonomy>",
+        "<subagents>",
+        "<tool_discovery>",
+        "<conversation>",
+        "<memory>",
+        "<incoming_messages>",
+        "<files>",
+        "<browser>",
+        "<scheduled_tasks>",
+        "<osint>",
+        "<usb>",
+        "<host_access>",
+        "<information_sources>",
+    ):
+        assert tag in prompt
     assert app.cfg.primary_model.startswith("gemini-3")
     assert "Architecture" in app.system_docs("Architecture")
