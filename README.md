@@ -2,7 +2,6 @@
 
 **Self-hosted autonomous Telegram AI agent** built for continuous single-chat operation, isolated Docker Chrome automation, BM25 deferred tool loading, semantic long-term memory, parallel multi-agent workers, and time-locked host security.
 
-[![CI](https://github.com/aliysnm/sigil/actions/workflows/ci.yml/badge.svg)](https://github.com/aliysnm/sigil/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 
