@@ -2,6 +2,7 @@
 
 **Self-hosted autonomous Telegram AI agent** built for continuous single-chat operation, isolated Docker Chrome automation, BM25 deferred tool loading, semantic long-term memory, parallel multi-agent workers, and time-locked host security.
 
+[![CI](https://github.com/aliysnm/sigil/actions/workflows/ci.yml/badge.svg)](https://github.com/aliysnm/sigil/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 
@@ -11,7 +12,14 @@
 
 Sigil is a production-hardened, self-hosted autonomous assistant built to run 24/7 on your own Linux machine and talk to a single owner over one continuous Telegram thread. Rather than acting as a stateless chatbot, Sigil maintains long-term semantic memory, compacts and archives its own history without losing details, automates a real persistent Chrome browser inside an isolated Docker sandbox, delegates long tasks to parallel background sub-agents, runs recurring monitors and timers, and enforces strict safety boundaries around passive OSINT, USB drives, and time-locked host access.
 
-See [docs/SYSTEM_GUIDE.md](docs/SYSTEM_GUIDE.md) for the runtime manual and [SECURITY.md](SECURITY.md) for the full threat model.
+### Why Sigil?
+
+- **One continuous thread instead of disposable chats:** Atomic state writes (`fsync` + `os.replace`), automatic compaction with verbatim archives, semantic archive recall, and interrupted-turn recovery keep long-running work intact across restarts.
+- **Prompt-cache-safe BM25 deferred tool loading:** Exposing 20+ tool schemas on every step wastes context and busts caches. Sigil keeps a tiny static core prefix, discovers deferred tools on demand via BM25 (`search_tools`), and evicts idle tools after unused turns.
+- **Safe time-locked host escape hatch (`sigil-host-access`):** Disabled by default. When enabled for homelab maintenance, a root helper enforces turn-separated two-step owner confirmation, a mandatory 1-hour wait, a fixed 10-minute active window, and `systemd-run` control-group teardown when time expires.
+- **Real persistent Chrome, isolated cleanly:** Runs inside `sigil-sandbox` with Deep Shadow DOM numbered snapshots, visual coordinate-grid clicking, managed Chrome security policies, and localhost-only noVNC (`127.0.0.1:6080`).
+
+See [docs/SYSTEM_GUIDE.md](docs/SYSTEM_GUIDE.md) for the runtime manual, [SECURITY.md](SECURITY.md) for the threat model, and [CONTRIBUTING.md](CONTRIBUTING.md) to contribute.
 
 ---
 

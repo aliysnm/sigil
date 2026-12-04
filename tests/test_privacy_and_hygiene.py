@@ -101,6 +101,6 @@ def test_zero_personal_data_secrets_or_gemini2_anywhere_in_repo() -> None:
         for pat in SECRET_REGEXES:
             if pat.search(raw):
                 findings.append(f"{path.relative_to(REPO_ROOT)} matched secret pattern")
-        if path.name not in {"NOTICE", "README.md", "pyproject.toml"} and "aliysnm" in low:
+        if path.name not in {"NOTICE", "README.md", "pyproject.toml", "CONTRIBUTING.md"} and "aliysnm" in low:
             findings.append(f"{path.relative_to(REPO_ROOT)} matched handle outside package metadata")
     assert findings == [], f"Privacy/hygiene violations: {findings[:20]}"
